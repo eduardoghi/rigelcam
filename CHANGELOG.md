@@ -4,6 +4,18 @@ User-visible changes, newest first.
 
 ## [Unreleased]
 
+## [0.1.9] (2026-12-18)
+
+### Changed
+
+- Updates the dependencies.
+
+### Fixed
+
+- A recording played faster than normal no longer goes back to normal speed after the second
+  pause, while the speed button still showed the faster one. The recorders leave the speed out of
+  their answer, and the player now asks for it again each time the recording resumes.
+
 ## [0.1.8] (2026-11-27)
 
 ### Fixed
