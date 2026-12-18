@@ -1,8 +1,8 @@
 name: Windows
 
 # Without this, code that only Windows builds is compiled for the first time by the release, when a
-# version is about to go out. Only changes that can break that build start it, and it checks without
-# linking or testing, which the release does.
+# version is about to go out. Only changes that can break that build start it. Besides clippy it runs
+# the tests of the app, since the release only builds and packages it.
 on:
   push:
     branches: [main]
@@ -100,3 +100,18 @@ jobs:
           $vcvars = Join-Path (& $vswhere -latest -property installationPath) 'VC\Auxiliary\Build\vcvars64.bat'
           cmd /c "`"$vcvars`" && cargo clippy -p rigelcam-app --all-targets --locked -- -D warnings -A clippy::too_many_arguments"
           if ($LASTEXITCODE -ne 0) { throw 'clippy failed' }
+      # The tests of the streams use the GStreamer of the installer above, its RTSP library included.
+      - name: tests
+        shell: pwsh
+        env:
+          QMAKE: C:\Qt\${{ env.QT_VERSION }}\msvc2022_64\bin\qmake.exe
+          PKG_CONFIG: C:\gstreamer\bin\pkg-config.exe
+          PKG_CONFIG_PATH: C:\gstreamer\lib\pkgconfig
+          GSTREAMER_ROOT: C:\gstreamer
+        run: |
+          $qt = "C:\Qt\$env:QT_VERSION\msvc2022_64"
+          $env:PATH = "$qt\bin;C:\gstreamer\bin;$env:PATH"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vcvars = Join-Path (& $vswhere -latest -property installationPath) 'VC\Auxiliary\Build\vcvars64.bat'
+          cmd /c "`"$vcvars`" && cargo test -p rigelcam-app --locked"
+          if ($LASTEXITCODE -ne 0) { throw 'the tests failed' }
