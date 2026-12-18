@@ -4,7 +4,7 @@
 //! elsewhere, live video from the camera itself and recordings from the HTTP API.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::c_void;
+use std::ffi::{c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -18,6 +18,7 @@ use gstreamer::prelude::*;
 #[cfg(unix)]
 use gstreamer_allocators::DmaBufMemory;
 use gstreamer_app::{AppSink, AppSinkCallbacks, AppSrc};
+use gstreamer_rtsp_sys as rtsp;
 #[cfg(windows)]
 use gstreamer_video::VideoInfo;
 use gstreamer_video::{VideoColorMatrix, VideoColorRange, VideoColorimetry, VideoMeta};
@@ -1029,6 +1030,58 @@ fn limit_logins(src: &gst::Element) {
     });
 }
 
+/// Puts `Speed` back in each PLAY once `asked` is set. rtspsrc sends the speed it read in the
+/// answer to the last PLAY, and 1 when the answer has none, which is what the recorders do even
+/// while they follow it. Without this, from the second resume after a pause the recording plays at
+/// normal speed. A PLAY that already has `Speed` or `Scale`, from a recorder that answers it, goes
+/// as rtspsrc made it.
+fn keep_speed(src: &gst::Element, rate: u32, asked: Arc<AtomicBool>) {
+    let speed = CString::new(rate.to_string()).unwrap();
+    src.connect("before-send", false, move |values| {
+        if asked.load(Ordering::Relaxed) {
+            use gst::glib::translate::ToGlibPtr;
+            // A boxed GstRTSPMessage, which rtspsrc lends for the call and sends right after.
+            let value: *const gst::glib::gobject_ffi::GValue = values[1].to_glib_none().0;
+            unsafe {
+                let message = gst::glib::gobject_ffi::g_value_get_boxed(value);
+                add_speed(message as *mut rtsp::GstRTSPMessage, &speed);
+            }
+        }
+        // The signal has to return a boolean, and false would hold the request back.
+        Some(true.to_value())
+    });
+}
+
+/// Adds `Speed` to `message` when it is a PLAY without a speed of its own.
+///
+/// # Safety
+/// `message` has to be a valid `GstRTSPMessage`, not used elsewhere during the call.
+unsafe fn add_speed(message: *mut rtsp::GstRTSPMessage, speed: &CStr) {
+    if message.is_null()
+        || rtsp::gst_rtsp_message_get_type(message) != rtsp::GST_RTSP_MESSAGE_REQUEST
+    {
+        return;
+    }
+    let mut method = 0;
+    let parsed = rtsp::gst_rtsp_message_parse_request(
+        message,
+        &mut method,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+    );
+    if parsed != rtsp::GST_RTSP_OK || method != rtsp::GST_RTSP_PLAY {
+        return;
+    }
+    let has = |name: &CStr| {
+        let mut value = std::ptr::null_mut();
+        rtsp::gst_rtsp_message_get_header_by_name(message, name.as_ptr(), &mut value, 0)
+            == rtsp::GST_RTSP_OK
+    };
+    if !has(c"Speed") && !has(c"Scale") {
+        rtsp::gst_rtsp_message_add_header_by_name(message, c"Speed".as_ptr(), speed.as_ptr());
+    }
+}
+
 /// What the recorder answers when asked for a recording over RTSP.
 #[derive(Debug, PartialEq)]
 pub enum Access {
@@ -1129,6 +1182,10 @@ fn build_pipeline(
     share_decoder_device(&pipeline);
     let src = rtsp_source(&source.url, &source.user, &source.password)?;
     src.set_property("latency", 300u32);
+    if source.recording && source.rate > 1 {
+        // From the first frame, since the worker asks for the speed only then.
+        keep_speed(&src, source.rate, progress.received_video.clone());
+    }
     pipeline.add(&src).ok()?;
 
     src.connect("select-stream", false, |values| {
@@ -1533,6 +1590,16 @@ mod tests {
     // password repeated can get a user locked out of the recorder.
     #[test]
     fn a_wrong_password_stops_after_a_few_requests() {
+        a_wrong_password_stops(false);
+    }
+
+    // Both answer `before-send`, where a false from either holds the request back.
+    #[test]
+    fn keeping_the_speed_leaves_the_limit_on_logins() {
+        a_wrong_password_stops(true);
+    }
+
+    fn a_wrong_password_stops(keeping_speed: bool) {
         gst::init().unwrap();
         let (port, requests) = counting_recorder(
             "401 Unauthorized",
@@ -1546,6 +1613,9 @@ mod tests {
             .build()
             .unwrap();
         limit_logins(&src);
+        if keeping_speed {
+            keep_speed(&src, 4, Arc::new(AtomicBool::new(true)));
+        }
         let pipeline = gst::Pipeline::new();
         pipeline.add(&src).unwrap();
         pipeline.set_state(gst::State::Playing).unwrap();
@@ -1560,6 +1630,231 @@ mod tests {
         pipeline.set_state(gst::State::Null).unwrap();
         assert!(error.error().matches(gst::ResourceError::NotAuthorized));
         assert!(requests.load(Ordering::Relaxed) <= MAX_REQUESTS_BEFORE_LOGIN);
+    }
+
+    /// A recorder that plays a recording over RTP in the RTSP connection, while not paused, and
+    /// keeps the requests it got. With `echo_speed` it answers each PLAY with the `Speed` it asked.
+    fn playing_recorder(echo_speed: bool) -> (u16, Arc<Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let kept = requests.clone();
+        std::thread::spawn(move || {
+            let Some(Ok(stream)) = listener.incoming().next() else {
+                return;
+            };
+            let writer = Arc::new(Mutex::new(stream.try_clone().unwrap()));
+            let playing = Arc::new(AtomicBool::new(false));
+            let (sender, sending) = (writer.clone(), playing.clone());
+            std::thread::spawn(move || {
+                let mut sequence = 0u16;
+                // Until the connection ends, when the other thread lets go of `playing`.
+                while Arc::strong_count(&sending) > 1 {
+                    std::thread::sleep(Duration::from_millis(20));
+                    if !sending.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let mut packet = vec![b'$', 0, 0, 14, 0x80, 96];
+                    packet.extend(sequence.to_be_bytes());
+                    packet.extend((u32::from(sequence) * 1800).to_be_bytes());
+                    packet.extend([0, 0, 0, 1, 0x09, 0x10]);
+                    if sender.lock().unwrap().write_all(&packet).is_err() {
+                        return;
+                    }
+                    sequence = sequence.wrapping_add(1);
+                }
+            });
+            let mut reader = stream;
+            let mut pending = Vec::new();
+            let mut buffer = [0; 4096];
+            while let Ok(size) = reader.read(&mut buffer) {
+                if size == 0 {
+                    return;
+                }
+                pending.extend_from_slice(&buffer[..size]);
+                loop {
+                    // RTCP from rtspsrc, in the same connection.
+                    if pending.first() == Some(&b'$') {
+                        if pending.len() < 4 {
+                            break;
+                        }
+                        let length = 4 + usize::from(u16::from_be_bytes([pending[2], pending[3]]));
+                        if pending.len() < length {
+                            break;
+                        }
+                        pending.drain(..length);
+                        continue;
+                    }
+                    let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        break;
+                    };
+                    let request = String::from_utf8_lossy(&pending[..end]).into_owned();
+                    pending.drain(..end + 4);
+                    let header = |name: &str| {
+                        request.lines().find_map(|line| {
+                            let (key, value) = line.split_once(':')?;
+                            key.eq_ignore_ascii_case(name)
+                                .then(|| value.trim().to_owned())
+                        })
+                    };
+                    let sequence = header("CSeq").unwrap_or_default();
+                    let mut answer =
+                        format!("RTSP/1.0 200 OK\r\nCSeq: {sequence}\r\nSession: 1\r\n");
+                    let method = request.split(' ').next().unwrap_or_default().to_owned();
+                    match method.as_str() {
+                        "OPTIONS" => {
+                            answer.push_str("Public: DESCRIBE, SETUP, PLAY, PAUSE, TEARDOWN\r\n")
+                        }
+                        "DESCRIBE" => {
+                            let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=r\r\nt=0 0\r\n\
+                                       a=range:npt=0-1000\r\nm=video 0 RTP/AVP 96\r\n\
+                                       a=rtpmap:96 H264/90000\r\na=control:trackID=0\r\n";
+                            answer.push_str(&format!(
+                                "Content-Type: application/sdp\r\nContent-Base: rtsp://127.0.0.1:{port}/cam/\r\nContent-Length: {}\r\n\r\n{sdp}",
+                                sdp.len()
+                            ));
+                        }
+                        "SETUP" => {
+                            answer.push_str("Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n")
+                        }
+                        "PLAY" => {
+                            answer.push_str("Range: npt=0.000-1000.000\r\n");
+                            if let Some(speed) = header("Speed").filter(|_| echo_speed) {
+                                answer.push_str(&format!("Speed: {speed}\r\n"));
+                            }
+                        }
+                        _ => {}
+                    }
+                    if !answer.ends_with("\r\n\r\n") {
+                        answer.push_str("\r\n");
+                    }
+                    if writer.lock().unwrap().write_all(answer.as_bytes()).is_err() {
+                        return;
+                    }
+                    match method.as_str() {
+                        "PLAY" => playing.store(true, Ordering::Relaxed),
+                        "PAUSE" | "TEARDOWN" => playing.store(false, Ordering::Relaxed),
+                        _ => {}
+                    }
+                    kept.lock().unwrap().push(request);
+                }
+            }
+        });
+        (port, requests)
+    }
+
+    /// Each PLAY and PAUSE the recorder got, with its `Speed` headers, from opening at 1x, asking for
+    /// 4x after the first frame as the worker does, and pausing and resuming 3 times.
+    fn speeds_over_pauses(echo_speed: bool) -> Vec<String> {
+        gst::init().unwrap();
+        let (port, requests) = playing_recorder(echo_speed);
+        let plays = || {
+            let requests = requests.lock().unwrap();
+            requests.iter().filter(|r| r.starts_with("PLAY ")).count()
+        };
+        let pauses = || {
+            let requests = requests.lock().unwrap();
+            requests.iter().filter(|r| r.starts_with("PAUSE ")).count()
+        };
+        let waits_for = |done: &dyn Fn() -> bool| {
+            let started = Instant::now();
+            while !done() {
+                assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "the playback stopped short"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let src = rtsp_source(&format!("rtsp://127.0.0.1:{port}/cam"), "u", "p").unwrap();
+        let asked = Arc::new(AtomicBool::new(false));
+        keep_speed(&src, 4, asked.clone());
+        let pipeline = gst::Pipeline::new();
+        pipeline.add(&src).unwrap();
+        let flowing = Arc::new(AtomicBool::new(false));
+        let seen = flowing.clone();
+        let weak = pipeline.downgrade();
+        src.connect_pad_added(move |_, pad| {
+            let pipeline = weak.upgrade().unwrap();
+            let sink = gst::ElementFactory::make("fakesink")
+                .property("sync", false)
+                .property("signal-handoffs", true)
+                .build()
+                .unwrap();
+            let seen = seen.clone();
+            sink.connect("handoff", false, move |_| {
+                seen.store(true, Ordering::Relaxed);
+                None
+            });
+            pipeline.add(&sink).unwrap();
+            sink.sync_state_with_parent().unwrap();
+            pad.link(&sink.static_pad("sink").unwrap()).unwrap();
+        });
+        pipeline.set_state(gst::State::Playing).unwrap();
+        waits_for(&|| flowing.load(Ordering::Relaxed));
+        let before = plays();
+        flowing.store(false, Ordering::Relaxed);
+        // In the order of `watch`, which marks the first frame before it seeks.
+        asked.store(true, Ordering::Relaxed);
+        pipeline
+            .seek(
+                4.0,
+                gst::SeekFlags::FLUSH,
+                gst::SeekType::Set,
+                gst::ClockTime::ZERO,
+                gst::SeekType::None,
+                gst::ClockTime::NONE,
+            )
+            .unwrap();
+        waits_for(&|| plays() > before && flowing.load(Ordering::Relaxed));
+        for _ in 0..3 {
+            let (paused, played) = (pauses(), plays());
+            pipeline.set_state(gst::State::Paused).unwrap();
+            waits_for(&|| pauses() > paused);
+            flowing.store(false, Ordering::Relaxed);
+            pipeline.set_state(gst::State::Playing).unwrap();
+            waits_for(&|| plays() > played && flowing.load(Ordering::Relaxed));
+        }
+        // Before stopping, which sends a PAUSE of its own.
+        let got = requests.lock().unwrap().clone();
+        pipeline.set_state(gst::State::Null).unwrap();
+        got.iter()
+            .filter(|r| r.starts_with("PLAY ") || r.starts_with("PAUSE "))
+            .map(|request| {
+                let speeds = request
+                    .lines()
+                    .filter(|line| line.to_lowercase().starts_with("speed:"));
+                let method = request.split(' ').next().unwrap();
+                std::iter::once(method)
+                    .chain(speeds)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect()
+    }
+
+    const SPEED_OVER_PAUSES: [&str; 9] = [
+        "PLAY",
+        "PAUSE",
+        "PLAY Speed: 4",
+        "PAUSE",
+        "PLAY Speed: 4",
+        "PAUSE",
+        "PLAY Speed: 4",
+        "PAUSE",
+        "PLAY Speed: 4",
+    ];
+
+    // rtspsrc reads the speed back from the answer to each PLAY, and the recorders leave it out, so
+    // without `keep_speed` the PLAY after the second pause goes without it.
+    #[test]
+    fn the_speed_survives_many_pauses() {
+        assert_eq!(speeds_over_pauses(false), SPEED_OVER_PAUSES);
+    }
+
+    #[test]
+    fn a_recorder_that_answers_the_speed_gets_it_once() {
+        assert_eq!(speeds_over_pauses(true), SPEED_OVER_PAUSES);
     }
 
     #[cfg(unix)]
