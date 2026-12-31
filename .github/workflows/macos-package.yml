@@ -1,0 +1,100 @@
+name: macOS package
+
+# The build, the app and the dmg of macOS, as the release makes them. The release calls this, and a
+# change to what goes into the package starts it too.
+on:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+      # Keeps the dmg for the draft.
+      release:
+        type: boolean
+        default: false
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "packaging/macos/**"
+      - "packaging/windows/licenses/**"
+      - "assets/branding/**"
+      - "LICENSE"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "about.toml"
+      - "about.hbs"
+      - ".github/workflows/macos-package.yml"
+  pull_request:
+    paths:
+      - "crates/**"
+      - "packaging/macos/**"
+      - "packaging/windows/licenses/**"
+      - "assets/branding/**"
+      - "LICENSE"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "about.toml"
+      - "about.hbs"
+      - ".github/workflows/macos-package.yml"
+
+permissions:
+  contents: read
+
+# The name of the calling workflow keeps a release apart from a check of the same branch.
+concurrency:
+  group: macos-package-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+env:
+  CARGO_ABOUT_VERSION: 0.9.3
+  CARGO_ABOUT_MACOS_SHA256: 45520df8680978a6e7c4023ace0e3f311c73efc208cd68e5a7f4ed4822fa0349
+
+jobs:
+  package:
+    name: build for macOS
+    # Apple Silicon. The app needs this macOS or a newer one, since the libraries of Homebrew are
+    # built for the system they are installed on.
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      # The release names the version, and a check of a change uses the one in Cargo.toml.
+      - name: read the version
+        env:
+          GIVEN: ${{ inputs.version }}
+        run: |
+          version=${GIVEN:-$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/rigelcam-app/Cargo.toml | head -1)}
+          test -n "$version"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: install Qt and GStreamer
+        run: brew install qtbase qtdeclarative qtsvg qttools gstreamer pkgconf
+      # The version and components in rust-toolchain.toml.
+      - run: rustup toolchain install
+      - name: write the notices of the crates
+        run: |
+          name="cargo-about-$CARGO_ABOUT_VERSION-aarch64-apple-darwin"
+          curl -fsSLO "https://github.com/EmbarkStudios/cargo-about/releases/download/$CARGO_ABOUT_VERSION/$name.tar.gz"
+          echo "$CARGO_ABOUT_MACOS_SHA256  $name.tar.gz" | shasum -a 256 --check
+          tar xzf "$name.tar.gz"
+          "./$name/cargo-about" generate --locked --fail --target aarch64-apple-darwin \
+            -o "$RUNNER_TEMP/Rust-crates.txt" about.hbs
+      - name: build and bundle
+        run: |
+          QMAKE="$(brew --prefix qtbase)/bin/qmake"
+          export QMAKE
+          cargo build --release --locked -p rigelcam-app
+          packaging/macos/bundle.sh target/release/rigelcam "$RUNNER_TEMP/Rust-crates.txt" \
+            "rigelcam-$VERSION-macos-arm64.dmg"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          # The draft of the release takes the artifact by this name.
+          name: macos
+          path: rigelcam-*-macos-arm64.dmg
+          if-no-files-found: error
+          retention-days: ${{ inputs.release && 90 || 7 }}

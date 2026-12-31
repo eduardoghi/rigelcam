@@ -1,0 +1,13 @@
+This app includes Qt and GStreamer, loaded as separate libraries, so they can be replaced by
+versions built by you. After replacing one, sign the app again with
+codesign --force --deep --sign - Rigelcam.app
+
+Qt is available under the GNU LGPL version 3, in licenses/LGPL-3.0.txt, which adds to the GNU GPL
+version 3 in licenses/GPL-3.0.txt. Source code is at https://download.qt.io/.
+
+GStreamer is available under the GNU LGPL version 2.1 or later, in licenses/LGPL-2.1.txt. Some
+plugins have terms of their own. Source code is at https://gstreamer.freedesktop.org/src/.
+
+The libraries come from Homebrew, and the license files each package ships are in
+licenses/homebrew, in a folder with its name and version. The Rust crates compiled into the app
+have their notices in licenses/Rust-crates.txt.

@@ -14,7 +14,7 @@ accepted = [
     "MPL-2.0",
 ]
 # The systems there are packages for. Crates only used elsewhere don't go into them.
-targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
+targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
 # Build scripts and tests run on the machine that compiles, and nothing of them ships.
 ignore-build-dependencies = true
 ignore-dev-dependencies = true
