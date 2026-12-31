@@ -4,6 +4,11 @@ User-visible changes, newest first.
 
 ## [Unreleased]
 
+### Added
+
+- A version for macOS on Apple Silicon, in a dmg. It isn't notarized, so the first time it has to
+  be allowed in Privacy & Security, under System Settings.
+
 ## [0.1.9] (2026-12-18)
 
 ### Changed

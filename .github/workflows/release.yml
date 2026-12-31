@@ -92,6 +92,13 @@ jobs:
       version: ${{ needs.checks.outputs.version }}
       release: true
 
+  macos:
+    needs: checks
+    uses: ./.github/workflows/macos-package.yml
+    with:
+      version: ${{ needs.checks.outputs.version }}
+      release: true
+
   linux:
     name: build for Linux
     needs: checks
@@ -130,7 +137,7 @@ jobs:
   # in as this workflow.
   draft:
     name: create the draft
-    needs: [checks, windows, linux]
+    needs: [checks, windows, linux, macos]
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     # Holds the signing key, and only admits runs on main.

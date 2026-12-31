@@ -1,6 +1,6 @@
 //! Pipeline of a camera, which hands decoded frames to a video item and reconnects by itself. On
-//! Linux they go as DMABuf, and on Windows as Direct3D 11 textures of the decoder. Video comes from
-//! the recorder over RTSP. What it answers 404 to while the camera works comes from
+//! Linux they go as DMABuf, on Windows as Direct3D 11 textures of the decoder, and on macOS as
+//! frames in memory. Video comes from the recorder over RTSP. What it answers 404 to while the camera works comes from
 //! elsewhere, live video from the camera itself and recordings from the HTTP API.
 
 use std::collections::{HashMap, HashSet};
@@ -15,11 +15,11 @@ use rigelcam_core::dav::{Codec, Frame, Reader};
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use gstreamer_allocators::DmaBufMemory;
 use gstreamer_app::{AppSink, AppSinkCallbacks, AppSrc};
 use gstreamer_rtsp_sys as rtsp;
-#[cfg(windows)]
+#[cfg(not(target_os = "linux"))]
 use gstreamer_video::VideoInfo;
 use gstreamer_video::{VideoColorMatrix, VideoColorRange, VideoColorimetry, VideoMeta};
 
@@ -33,20 +33,26 @@ const H265_DECODER: &str = "d3d11h265dec";
 #[cfg(windows)]
 // P010 is what a decoder gives for 10 bit video, which some H.265 cameras send.
 const DECODED_CAPS: &str = "video/x-raw(memory:D3D11Memory),format=(string){NV12,P010_10LE}";
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const H264_DECODER: &str = "vah264dec";
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const H265_DECODER: &str = "vah265dec";
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const DECODED_CAPS: &str = "video/x-raw(memory:DMABuf),format=DMA_DRM";
+#[cfg(target_os = "macos")]
+const H264_DECODER: &str = "vtdec_hw";
+#[cfg(target_os = "macos")]
+const H265_DECODER: &str = "vtdec_hw";
+#[cfg(target_os = "macos")]
+const DECODED_CAPS: &str = "video/x-raw,format=(string){NV12,P010_10LE}";
 
 /// Without these no camera opens, whatever the recorder sends.
 const REQUIRED_ELEMENTS: [&str; 4] = ["rtspsrc", "rtph264depay", "h264parse", H264_DECODER];
 const H265_ELEMENTS: [&str; 3] = ["rtph265depay", "h265parse", H265_DECODER];
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const DRM_FORMAT_NV12: u32 = 0x3231_564e;
 /// What VA gives for 10 bit video, which some H.265 cameras send.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const DRM_FORMAT_P010: u32 = 0x3031_3050;
 const RTSP_FORBIDDEN: u32 = 403;
 /// Wait before a stream that dropped opens again, which grows while it keeps failing.
@@ -272,13 +278,13 @@ pub fn missing_h265_elements() -> Vec<&'static str> {
 }
 
 /// The GStreamer version of this system, if it is too old for the decoded caps on Linux.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub fn old_gstreamer() -> Option<String> {
     let (major, minor, micro, _) = gst::version();
     ((major, minor) < (1, 24)).then(|| format!("{major}.{minor}.{micro}"))
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "linux"))]
 pub fn old_gstreamer() -> Option<String> {
     None
 }
@@ -1290,7 +1296,7 @@ fn fail(pipeline: &gst::Pipeline, reason: &str) {
     let _ = pipeline.post_message(gst::message::Error::new(gst::CoreError::Failed, reason));
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn drm_format_of(caps: &gst::CapsRef) -> Option<(u32, u64)> {
     let drm = caps.structure(0)?.get::<String>("drm-format").ok()?;
     let (format, modifier) = drm.split_once(':').unwrap_or((drm.as_str(), "0x0"));
@@ -1316,13 +1322,13 @@ fn stream_time_of(sample: &gst::Sample) -> Option<f64> {
 #[derive(Default)]
 struct FrameFormat {
     caps: Option<gst::Caps>,
-    #[cfg(windows)]
+    #[cfg(not(target_os = "linux"))]
     width: i32,
-    #[cfg(windows)]
+    #[cfg(not(target_os = "linux"))]
     height: i32,
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fourcc: u32,
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     modifier: u64,
     full_range: i32,
     matrix: i32,
@@ -1336,12 +1342,12 @@ impl FrameFormat {
             self.caps = None;
             // On Linux the size comes from the meta of each frame, and the caps of a DMABuf can't
             // be read as plain video.
-            #[cfg(windows)]
+            #[cfg(not(target_os = "linux"))]
             {
                 let info = VideoInfo::from_caps(caps).ok()?;
                 (self.width, self.height) = (info.width() as i32, info.height() as i32);
             }
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
             {
                 (self.fourcc, self.modifier) = drm_format_of(caps)?;
             }
@@ -1368,7 +1374,7 @@ fn color_of(caps: &gst::CapsRef) -> Option<(i32, i32)> {
     ))
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "linux"))]
 fn push_sample(
     shared: &Shared,
     sample: gst::Sample,
@@ -1402,7 +1408,7 @@ fn push_sample(
     Some(())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn push_sample(
     shared: &Shared,
     sample: gst::Sample,
@@ -1858,6 +1864,7 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn eight_and_ten_bit_frames_are_taken() {
         gst::init().unwrap();

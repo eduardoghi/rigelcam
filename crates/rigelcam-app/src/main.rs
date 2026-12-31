@@ -23,7 +23,37 @@ extern "C" {
     fn rigel_has_window() -> bool;
 }
 
+/// Inside Rigelcam.app only the plugins it brought are loaded, since those of a GStreamer installed
+/// on the Mac would bring a second copy of its libraries.
+#[cfg(target_os = "macos")]
+fn use_bundled_plugins() {
+    let Some(contents) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.parent()?.to_owned()))
+    else {
+        return;
+    };
+    let plugins = contents.join("PlugIns/gstreamer");
+    if !plugins.is_dir() {
+        return;
+    }
+    std::env::set_var("GST_PLUGIN_SYSTEM_PATH_1_0", plugins);
+    std::env::remove_var("GST_PLUGIN_PATH_1_0");
+    std::env::remove_var("GST_PLUGIN_PATH");
+    // The scanner is a program of its own, which the app doesn't bring.
+    std::env::set_var("GST_REGISTRY_FORK", "no");
+    // Apart from the registry of an installed GStreamer, which lists other plugins.
+    if let Some(home) = std::env::var_os("HOME") {
+        let registry = std::path::Path::new(&home).join("Library/Caches/rigelcam/gstreamer.bin");
+        std::env::set_var("GST_REGISTRY_1_0", registry);
+    }
+    // GLib would otherwise load the modules of the installed one. The folder doesn't exist.
+    std::env::set_var("GIO_MODULE_DIR", contents.join("PlugIns/gio"));
+}
+
 fn main() {
+    #[cfg(target_os = "macos")]
+    use_bundled_plugins();
     // Scanning the plugins in a process of its own would flash a console on Windows.
     #[cfg(windows)]
     std::env::set_var("GST_REGISTRY_FORK", "no");
@@ -33,8 +63,10 @@ fn main() {
     }
     #[cfg(windows)]
     std::env::set_var("QSG_RHI_BACKEND", "d3d11");
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     std::env::set_var("QSG_RHI_BACKEND", "opengl");
+    #[cfg(target_os = "macos")]
+    std::env::set_var("QSG_RHI_BACKEND", "metal");
     // Under X11 Qt defaults to GLX, and the video item imports frames through EGL.
     if std::env::var_os("QT_XCB_GL_INTEGRATION").is_none() {
         std::env::set_var("QT_XCB_GL_INTEGRATION", "xcb_egl");
@@ -45,6 +77,7 @@ fn main() {
     gstreamer::init().expect("could not start GStreamer");
 
     // Linux needs OpenGL ES for external textures, and Windows a device shared with the decoders.
+    // macOS needs nothing before the window.
     unsafe { rigel_prepare_graphics() };
 
     let mut app = QGuiApplication::new();

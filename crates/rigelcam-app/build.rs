@@ -57,8 +57,8 @@ fn embed_icon() {
 fn main() {
     compile_translation("pt_BR");
     compile_translation("es");
-    let windows = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows");
-    let include_paths = if windows {
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let include_paths = if os == "windows" {
         embed_icon();
         for library in ["d3d11", "dxgi", "d3dcompiler"] {
             println!("cargo:rustc-link-lib={library}");
@@ -66,14 +66,21 @@ fn main() {
         pkg_config::probe_library("gstreamer-d3d11-1.0")
             .expect("the GStreamer D3D11 library is required")
             .include_paths
+    } else if os == "macos" {
+        for framework in ["Foundation", "Metal"] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+        pkg_config::probe_library("gstreamer-video-1.0")
+            .expect("the GStreamer video library is required")
+            .include_paths
     } else {
         println!("cargo:rustc-link-lib=EGL");
         Vec::new()
     };
-    let node = if windows {
-        "cpp/video_node_d3d11.cpp"
-    } else {
-        "cpp/video_node_gles.cpp"
+    let node = match os.as_str() {
+        "windows" => "cpp/video_node_d3d11.cpp",
+        "macos" => "cpp/video_node_metal.mm",
+        _ => "cpp/video_node_gles.cpp",
     };
     // qt-build-utils runs qmlcachegen before qmltyperegistrar, so the QML would be compiled against
     // the types of the previous build. A new property then crashes the app as it opens on Windows
@@ -89,10 +96,13 @@ fn main() {
     .qrc("resources.qrc")
     .files(["src/grid.rs"])
     .cpp_files(["cpp/video_item.h", "cpp/video_item.cpp", node]);
-    // Only adds the headers of the GStreamer library that the Windows node uses.
+    // Adds the headers of the GStreamer library that the node uses, and ARC for Objective-C.
     let builder = unsafe {
         builder.cc_builder(|cc| {
             cc.includes(&include_paths);
+            if os == "macos" {
+                cc.flag("-fobjc-arc");
+            }
         })
     };
     builder.build();
